@@ -25,6 +25,7 @@ import threading
 import time
 
 from drive import get_driver, shutdown_driver
+from motor_safety import MotorSafety
 
 # ──────────────────────────────────────────────
 # Configuration
@@ -48,6 +49,9 @@ logging.basicConfig(
     ],
 )
 log = logging.getLogger("tcp_server")
+
+# Shared Pi-side authorization latch for all TCP clients and stop sources.
+MOTOR_SAFETY = MotorSafety()
 
 # ──────────────────────────────────────────────
 # Watchdog — stops motors if client goes silent
@@ -75,42 +79,52 @@ class Watchdog:
                 age = time.monotonic() - self._last_pet
             if age > self._timeout:
                 drv = get_driver()
-                drv.stop()   # ramp to zero (not hard estop)
+                MOTOR_SAFETY.dispatch("stop", {}, drv)  # ramp to zero (not hard estop)
 
 
 # ──────────────────────────────────────────────
 # Command dispatcher
 # ──────────────────────────────────────────────
-def dispatch(obj: dict) -> dict:
+def dispatch(obj: dict, peer_ip=None) -> dict:
     cmd = obj.get("cmd", "").lower()
+
+    # Read-only status query; do not initialize or access motor hardware.
+    if cmd == "safety_status":
+        return {
+            "status": "ok",
+            "estop_latched": MOTOR_SAFETY.estop_latched,
+        }
+
     drv = get_driver()
 
-    if cmd == "drive":
-        throttle = float(obj.get("throttle", 0.0))
-        steering = float(obj.get("steering", 0.0))
-        log.info("DRIVE: throttle=%.3f steering=%.3f", throttle, steering)
-        drv.set(throttle=throttle, steering=steering)
-        return {"status": "ok"}
+    # Serialize every motion-affecting TCP command through the Pi safety latch.
+    safety_response = MOTOR_SAFETY.dispatch(
+        cmd, obj, drv, peer_ip=peer_ip
+    )
+    if safety_response is not None:
+        if cmd == "estop":
+            log.warning("E-STOP received; Pi drive latch engaged")
+        elif cmd == "estop_reset":
+            if safety_response.get("status") == "ok":
+                log.warning("E-STOP reset accepted; outputs confirmed zero")
+            else:
+                log.warning(
+                    "E-STOP reset rejected from unauthorized peer %s", peer_ip
+                )
+        elif cmd == "drive" and safety_response.get("status") == "ok":
+            log.info(
+                "DRIVE: throttle=%.3f steering=%.3f",
+                float(obj.get("throttle", 0.0)),
+                float(obj.get("steering", 0.0)),
+            )
+        if cmd == "quit":
+            safety_response["msg"] = "bye"
+        return safety_response
 
-    elif cmd == "stop":
-        drv.stop()
-        return {"status": "ok"}
-
-    elif cmd == "estop":
-        drv.estop()
-        log.warning("E-STOP received")
-        return {"status": "ok"}
-
-    elif cmd == "ping":
+    if cmd == "ping":
         return {"status": "pong"}
 
-    elif cmd == "quit":
-        drv.stop()
-        return {"status": "ok", "msg": "bye"}
-
-    else:
-        return {"status": "error", "msg": f"unknown cmd: {cmd!r}"}
-
+    return {"status": "error", "msg": f"unknown cmd: {cmd!r}"}
 
 # ──────────────────────────────────────────────
 # Client handler (one thread per connection)
@@ -151,21 +165,22 @@ def handle_client(conn: socket.socket, addr: tuple, watchdog: Watchdog):
                 watchdog.pet()
 
                 try:
-                    resp = dispatch(obj)
+                    resp = dispatch(obj, peer_ip=addr[0])
                 except Exception as exc:
                     log.error("Dispatch error: %s", exc)
                     resp = {"status": "error", "msg": str(exc)}
 
+                resp["estop_latched"] = MOTOR_SAFETY.estop_latched
                 conn.sendall((json.dumps(resp) + "\n").encode())
 
-                if obj.get("cmd") == "quit":
+                if str(obj.get("cmd", "")).lower() == "quit":
                     return
 
     except Exception as exc:
         log.error("Client handler exception: %s", exc)
     finally:
         conn.close()
-        get_driver().stop()
+        MOTOR_SAFETY.dispatch("stop", {}, get_driver())
         log.info("Client handler closed for %s:%d", *addr)
 
 
@@ -173,12 +188,14 @@ def handle_client(conn: socket.socket, addr: tuple, watchdog: Watchdog):
 # Main server loop
 # ──────────────────────────────────────────────
 def run_server():
-    watchdog = Watchdog(WATCHDOG_SEC)
-
-    # Pre-init the driver so first command has no startup lag
+    # Initialize hardware and enforce immediate zero before accepting clients.
     log.info("Initialising motor driver …")
-    get_driver()
+    drv = get_driver()
+    MOTOR_SAFETY.dispatch("estop", {}, drv)
+    log.warning("Startup E-stop engaged; explicit reset required for drive.")
     log.info("Motor driver ready.")
+
+    watchdog = Watchdog(WATCHDOG_SEC)
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

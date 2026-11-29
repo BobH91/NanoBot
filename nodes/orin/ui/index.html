@@ -30,6 +30,38 @@ button {
     font-size: 20px;
 }
 
+#safety-controls {
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+
+#safety-controls button {
+    width: auto;
+    min-width: 150px;
+    padding: 0 14px;
+    white-space: nowrap;
+}
+
+#estop {
+    background: #b3261e;
+    color: white;
+}
+
+#estop-reset,
+#estop-reset:disabled {
+    background: #238b45;
+    color: white;
+}
+
+#estop-reset:disabled {
+    opacity: 0.7;
+    cursor: not-allowed;
+}
+
 .status {
     margin: 10px;
 }
@@ -88,6 +120,7 @@ button {
 <div id="status-conn">Connecting...</div>
 <div id="status-drive">Drive idle</div>
 <div id="status-pt">PT idle</div>
+<div id="status-pi-estop">PI E-STOP LATCH: UNKNOWN</div>
 </div>
 
 
@@ -147,9 +180,10 @@ value="50">
 </div>
 
 
-<button id="estop">
-E-STOP
-</button>
+<div class="panel" id="safety-controls">
+  <button id="estop">E-STOP</button>
+  <button id="estop-reset" disabled>RESET E-STOP</button>
+</div>
 
 
 <script>
@@ -192,10 +226,14 @@ async function connect() {
   const currentDc = currentPc.createDataChannel('control');
   dc = currentDc;
 
-  currentDc.onopen = () => setStatus('conn', '🟢 Connected');
+  currentDc.onopen = () => {
+    setStatus('conn', '🟢 Connected');
+    document.getElementById('estop-reset').disabled = false;
+  };
 
   currentDc.onclose = () => {
     if (pc !== currentPc) return;
+    document.getElementById('estop-reset').disabled = true;
     setStatus('conn', '🔴 Disconnected');
     scheduleReconnect();
   };
@@ -203,7 +241,9 @@ async function connect() {
   currentDc.onmessage = e => {
     const msg = JSON.parse(e.data);
     if (msg.event === 'estop') {
-      if (!msg.active) {
+      if (!msg.active && msg.pi_acknowledged === true) {
+        setStatus('drive', 'E-STOP RESET — PI ACKNOWLEDGED');
+      } else if (!msg.active) {
         setStatus('drive', 'Drive: idle');
       } else if (msg.pi_acknowledged === false) {
         setStatus('drive', 'E-STOP ACTIVE — PI ACK FAILED');
@@ -267,6 +307,12 @@ async function pollTags() {
     const resp = await fetch('/status', { cache: 'no-store' });
     if (!resp.ok) throw new Error('HTTP ' + resp.status);
     const status = await resp.json();
+    const piEstop = document.getElementById('status-pi-estop');
+    piEstop.textContent = status.pi_estop_latched === true
+      ? 'PI E-STOP LATCH: LATCHED'
+      : status.pi_estop_latched === false
+        ? 'PI E-STOP LATCH: CLEAR'
+        : 'PI E-STOP LATCH: UNKNOWN';
     const a = status.apriltag;
     const servo = status.servo || {};
     document.getElementById('servo-readout').textContent =
@@ -284,6 +330,8 @@ async function pollTags() {
         `margin ${fmt(t.decision_margin, 1)} | ham ${t.hamming}`));
     }
   } catch (e) {
+    document.getElementById('status-pi-estop').textContent =
+      'PI E-STOP LATCH: UNKNOWN';
     showTagLines(['AprilTag status unavailable (' + e.message + ')']);
   }
   setTimeout(pollTags, TAG_POLL_MS);
@@ -440,6 +488,21 @@ document.getElementById('estop').addEventListener('pointerdown', e => {
 });
 document.getElementById('estop').addEventListener('pointerup', e => {
   document.getElementById('estop').classList.remove('pressed');
+});
+
+// Reset is deliberately separate from E-STOP and requires confirmation.
+document.getElementById('estop-reset').addEventListener('click', () => {
+  if (!dc || dc.readyState !== 'open') {
+    setStatus('drive', 'RESET NOT SENT — DataChannel disconnected');
+    return;
+  }
+  if (!confirm('Reset the E-STOP latch? Only do this when the robot is safe.')) return;
+  try {
+    send({ cmd: 'estop_reset' });
+    setStatus('drive', 'RESET REQUEST SENT — awaiting Pi acknowledgement');
+  } catch (err) {
+    setStatus('drive', 'RESET SEND FAILED — E-STOP remains active');
+  }
 });
 
 connect();

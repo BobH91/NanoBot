@@ -54,9 +54,11 @@ exec(compile(
 ), env)
 
 class Client:
-    def __init__(self, estop=True, stop=True):
-        self.estop_result, self.stop_result = estop, stop
-        self.estop_calls = self.stop_calls = 0
+    def __init__(self, estop=True, stop=True, estop_reset=True):
+        self.estop_result = estop
+        self.stop_result = stop
+        self.estop_reset_result = estop_reset
+        self.estop_calls = self.stop_calls = self.estop_reset_calls = 0
 
     def estop(self):
         self.estop_calls += 1
@@ -65,6 +67,10 @@ class Client:
     def stop(self):
         self.stop_calls += 1
         return self.stop_result
+
+    def estop_reset(self):
+        self.estop_reset_calls += 1
+        return self.estop_reset_result
 
 class Servos:
     def __init__(self):
@@ -109,18 +115,23 @@ def test_estop_failure_latches():
 def test_reset_failure_preserves_latch():
     reset()
     env["_estop_active"] = True
-    client = Client(stop=False)
+    client = Client(estop_reset=False)
     env["get_client"] = lambda: client
     assert env["estop_reset"]() is False
     assert env["estop_is_active"]()
+    assert client.estop_reset_calls == 1
+    assert client.stop_calls == 0
     print("PASS: failed reset acknowledgement preserves local latch")
 
 def test_reset_success_clears_latch():
     reset()
     env["_estop_active"] = True
-    env["get_client"] = lambda: Client(stop=True)
+    client = Client(estop_reset=True)
+    env["get_client"] = lambda: client
     assert env["estop_reset"]() is True
     assert not env["estop_is_active"]()
+    assert client.estop_reset_calls == 1
+    assert client.stop_calls == 0
     print("PASS: acknowledged reset clears local latch")
 
 def test_browser_event_reports_failed_ack():

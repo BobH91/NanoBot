@@ -67,7 +67,7 @@ class ServoSafetyTests(unittest.TestCase):
     def test_scan_rows_within_tilt_limits(self):
         import config
         rows = config.SCAN_TILT_ROWS_DEG
-        self.assertEqual(rows, (-30, -15, 0, 5, 10))
+        self.assertEqual(rows, (-30, -15, -5, 0, 5, 10))
         self.assertTrue(all(
             config.TILT_MIN_DEG <= angle <= config.TILT_MAX_DEG
             for angle in rows

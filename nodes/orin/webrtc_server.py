@@ -42,6 +42,7 @@ from camera import get_grabber, shutdown_grabber
 from apriltag_worker import AprilTagWorker
 from servo import get_servos, shutdown_servos
 from scan_map import ScanRunner
+from autonomous_nav import MissionCoordinator
 from tcp_client import get_client, shutdown_client
 
 # ----------------------------------------------
@@ -81,6 +82,9 @@ _motion_lock  = threading.RLock()
 
 # Scan runner (created in on_startup); handle_command checks it for lockout
 _scan_runner = None
+
+# Autonomous mission state. A mission is created only by an explicit command.
+_mission_coordinator = None
 
 
 def _set_scan_runner(runner) -> None:
@@ -124,16 +128,16 @@ def estop_trigger() -> bool:
 
 def estop_reset() -> bool:
     global _estop_active
-    # Keep the local latch active unless the Pi acknowledges the stop.
+    # Keep the local latch active unless the Pi acknowledges the reset.
     with _motion_lock:
-        pi_acknowledged = get_client().stop()
+        pi_acknowledged = get_client().estop_reset()
         if not pi_acknowledged:
-            log.critical("E-STOP RESET REFUSED: Pi did not acknowledge stop")
+            log.critical("E-STOP RESET REFUSED: Pi did not acknowledge reset")
             return False
         with _estop_lock:
             _estop_active = False
 
-    log.info("E-STOP reset; Pi acknowledged stop")
+    log.info("E-STOP reset; Pi acknowledged latch release")
     return True
 
 
@@ -191,6 +195,65 @@ def handle_command(raw: str, channel) -> None:
 
     cmd = obj.get("cmd", "").lower()
 
+    if cmd == "mission_start":
+        global _mission_coordinator
+        try:
+            target_count = obj.get("target_count", 6)
+            with _motion_lock:
+                client = get_client()
+                runner = _scan_runner
+                if estop_is_active():
+                    message = "E-STOP active"
+                    ok = False
+                elif not client.is_connected():
+                    message = "Pi disconnected"
+                    ok = False
+                elif client.get_pi_estop_status() is not False:
+                    message = "Pi E-STOP status is not confirmed clear"
+                    ok = False
+                elif runner is not None and runner.is_running():
+                    message = "Scan already running"
+                    ok = False
+                elif (_mission_coordinator is not None
+                      and _mission_coordinator.mission.state
+                      not in ("complete", "fault")):
+                    message = "Mission already active"
+                    ok = False
+                elif not client.stop():
+                    message = "Pi did not acknowledge stop"
+                    ok = False
+                else:
+                    _mission_coordinator = MissionCoordinator(target_count)
+                    message = "Mission started"
+                    ok = True
+            _send(channel, {
+                "event": "mission",
+                "ok": ok,
+                "message": message,
+                "target_count": target_count,
+            })
+        except (TypeError, ValueError) as exc:
+            _send(channel, {
+                "event": "mission", "ok": False, "message": str(exc)
+            })
+        return
+
+    if cmd == "mission_stop":
+        with _motion_lock:
+            if _mission_coordinator is not None:
+                _mission_coordinator.interrupt("user_requested_stop")
+            try:
+                acknowledged = bool(get_client().stop())
+            except Exception:
+                acknowledged = False
+        _send(channel, {
+            "event": "mission",
+            "ok": acknowledged,
+            "message": "Mission stopped" if acknowledged
+                       else "Stop acknowledgement failed",
+        })
+        return
+
     if cmd == "estop":
         pi_acknowledged = estop_trigger()
         _send(channel, {
@@ -214,7 +277,10 @@ def handle_command(raw: str, channel) -> None:
         return
 
     if cmd == "stop":
-        get_client().stop()
+        with _motion_lock:
+            if _mission_coordinator is not None:
+                _mission_coordinator.interrupt("manual_stop_command")
+            get_client().stop()
         return
 
     motion_commands = (
@@ -234,6 +300,10 @@ def handle_command(raw: str, channel) -> None:
             return
 
         client = get_client()
+        if _mission_coordinator is not None:
+            if _mission_coordinator.mission.state not in ("complete", "fault"):
+                _mission_coordinator.interrupt("manual_motion_command")
+                client.stop()
         if cmd == "drive":
             client.drive(
                 throttle=float(obj.get("throttle", 0.0)),
@@ -582,6 +652,19 @@ async def status_handler(request: web.Request) -> web.Response:
             "servo":     servos.get_position(),
             "rpi":       client.is_connected(),
             "estop":     estop_is_active(),
+            "pi_estop_latched": client.get_pi_estop_status(),
+            "mission": (
+                {
+                    "state": _mission_coordinator.mission.state,
+                    "action": _mission_coordinator.mission.action,
+                    "target_id": _mission_coordinator.mission.target_id,
+                    "visited_ids": list(
+                        _mission_coordinator.mission.visited_ids
+                    ),
+                    "target_count": _mission_coordinator.mission.target_count,
+                }
+                if _mission_coordinator is not None else None
+            ),
             "peers":     len(pcs),
             "apriltag":  apriltag_status,
         }),
@@ -623,6 +706,99 @@ async def scan_status_handler(request: web.Request) -> web.Response:
     return web.json_response(request.app["scan_runner"].status())
 
 
+def _mission_tick(app: web.Application) -> None:
+    """Advance one autonomous mission step; all hardware dispatch is guarded."""
+    coordinator = _mission_coordinator
+    if coordinator is None:
+        return
+
+    with _motion_lock:
+        mission = coordinator.mission
+        if mission.state in ("complete", "fault"):
+            return
+
+        client = get_client()
+        runner = app.get("scan_runner")
+
+        # Require confirmed live safety state before every mission action.
+        if estop_is_active():
+            coordinator.interrupt("local_estop_active")
+            return
+        if not client.is_connected():
+            coordinator.interrupt("pi_disconnected")
+            return
+        if client.get_pi_estop_status() is not False:
+            coordinator.interrupt("pi_estop_not_confirmed_clear")
+            try:
+                client.stop()
+            except Exception:
+                log.exception("Mission safety stop failed")
+            return
+        if runner is None:
+            coordinator.interrupt("scan_runner_unavailable")
+            client.stop()
+            return
+
+        if mission.state == "scanning":
+            if runner.is_running():
+                return
+            scan_status = runner.status()
+            if scan_status.get("state") != "done":
+                coordinator.interrupt(
+                    "scan_failed:" + str(scan_status.get("state"))
+                )
+                client.stop()
+                return
+
+            next_intent = coordinator.scan_complete(scan_status)
+            if next_intent.action == "turn_right":
+                # Do not guess the IMU yaw sign or initiate an unverified turn.
+                coordinator.interrupt("right_turn_direction_unverified")
+                client.stop()
+                log.warning(
+                    "MISSION STOPPED: scan found no new tag; "
+                    "right-turn direction has not been verified"
+                )
+            return
+
+        if mission.state != "approaching":
+            coordinator.interrupt("unexpected_mission_state")
+            client.stop()
+            return
+
+        result = app["apriltag_worker"].latest_result()
+        step = coordinator.approach_step(
+            result,
+            estop_active=estop_is_active(),
+            scan_running=runner.is_running(),
+            pi_connected=client.is_connected(),
+        )
+        motion = step.approach
+
+        if motion is not None and motion.state == "approaching":
+            if not client.drive(
+                throttle=motion.throttle,
+                steering=motion.steering,
+            ):
+                coordinator.interrupt("drive_dispatch_failed")
+                client.stop()
+                return
+        else:
+            # No fresh confirmed approach intent means no continued drive.
+            client.stop()
+
+        if step.mission.action == "scan":
+            if not client.stop():
+                coordinator.interrupt("pre_scan_stop_not_acknowledged")
+                return
+            ok, message = runner.start()
+            if not ok:
+                coordinator.interrupt("scan_start_failed:" + str(message))
+                client.stop()
+                return
+            log.info("MISSION: scan started after reaching tag")
+
+
 async def _apriltag_loop(app: web.Application) -> None:
     worker = app["apriltag_worker"]
     grabber = get_grabber()
@@ -634,6 +810,7 @@ async def _apriltag_loop(app: web.Application) -> None:
             if frame is not None:
                 worker.submit_frame(frame, frame_time)
 
+            await asyncio.to_thread(_mission_tick, app)
             await asyncio.sleep(0.1)
     except asyncio.CancelledError:
         raise

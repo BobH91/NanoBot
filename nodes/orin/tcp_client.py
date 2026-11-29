@@ -58,6 +58,8 @@ class DriveClient:
         self._sock: socket.socket | None = None
         self._lock      = threading.Lock()
         self._connected = False
+        self._pi_estop_latched = None
+        self._pi_estop_updated_at = None
 
         # Rate limiting
         self._last_send = 0.0
@@ -96,6 +98,10 @@ class DriveClient:
         """Ramp motors to zero."""
         return self._send({"cmd": "stop"})
 
+    def estop_reset(self) -> bool:
+        """Clear the Pi E-stop latch after its zero-output check."""
+        return self._send({"cmd": "estop_reset"})
+
     def estop(self) -> bool:
         """Immediate hardware stop — bypasses ramp."""
         return self._send({"cmd": "estop"})
@@ -104,6 +110,26 @@ class DriveClient:
         """Returns True if RPi responds with pong."""
         resp = self._send_recv({"cmd": "ping"})
         return resp is not None and resp.get("status") == "pong"
+
+    def get_pi_estop_status(self, max_age: float = 3.0) -> bool | None:
+        """Return the latest Pi latch state, or None if stale/unavailable."""
+        with self._lock:
+            if self._pi_estop_updated_at is None:
+                return None
+            if time.monotonic() - self._pi_estop_updated_at > max_age:
+                return None
+            return self._pi_estop_latched
+
+    def safety_status(self) -> bool | None:
+        """Return the Pi E-stop latch state, or None if unavailable."""
+        resp = self._send_recv({"cmd": "safety_status"})
+        if (
+            resp is None
+            or resp.get("status") != "ok"
+            or not isinstance(resp.get("estop_latched"), bool)
+        ):
+            return None
+        return resp["estop_latched"]
 
     def is_connected(self) -> bool:
         return self._connected
@@ -167,6 +193,11 @@ class DriveClient:
                     raise ConnectionResetError("Server closed connection")
                 resp = json.loads(raw.decode().strip())
                 self._last_activity = time.monotonic()
+                if isinstance(resp, dict) and isinstance(
+                    resp.get("estop_latched"), bool
+                ):
+                    self._pi_estop_latched = resp["estop_latched"]
+                    self._pi_estop_updated_at = self._last_activity
                 return resp
             except (OSError, json.JSONDecodeError, ConnectionResetError) as exc:
                 log.warning("Send/recv error: %s — reconnecting …", exc)
