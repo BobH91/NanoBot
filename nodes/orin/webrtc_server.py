@@ -652,7 +652,7 @@ async def status_handler(request: web.Request) -> web.Response:
             "servo":     servos.get_position(),
             "rpi":       client.is_connected(),
             "estop":     estop_is_active(),
-            "pi_estop_latched": client.get_pi_estop_status(),
+            "pi_estop_latched": client.safety_status(),
             "mission": (
                 {
                     "state": _mission_coordinator.mission.state,
