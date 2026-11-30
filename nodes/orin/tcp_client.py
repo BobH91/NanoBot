@@ -87,7 +87,7 @@ class DriveClient:
         # Rate limit
         now = time.monotonic()
         if now - self._last_send < SEND_INTERVAL:
-            return True
+            return False
         self._last_send = now
 
         return self._send({"cmd": "drive",

@@ -253,6 +253,12 @@ async function connect() {
         setStatus('drive', 'Drive: E-STOP');
       }
     }
+    else if (msg.event === 'command_ack') {
+      const label = String(msg.cmd || 'command').replace(/_/g, ' ').toUpperCase();
+      setStatus('drive', msg.ok
+        ? `${label}: ${msg.message || 'ACKNOWLEDGED'}`
+        : `${label}: NOT ACKNOWLEDGED — ${msg.message || 'unknown reason'}`);
+    }
   };
 
   currentPc.oniceconnectionstatechange = () => {
@@ -279,7 +285,13 @@ async function connect() {
 }
 
 function send(obj) {
-  if (dc && dc.readyState === 'open') dc.send(JSON.stringify(obj));
+  if (!dc || dc.readyState !== 'open') return false;
+  try {
+    dc.send(JSON.stringify(obj));
+    return true;
+  } catch (err) {
+    return false;
+  }
 }
 
 function setStatus(key, text) {
@@ -459,12 +471,18 @@ makeStick(document.getElementById('joy-base'),
   (x, y) => {
     const limit = Math.min(speed(), JOY_MAX_INPUT);
     const p = { cmd: 'drive', throttle: y * limit, steering: x * limit };
-    send(p);
-    setStatus('drive', `Drive: joy t=${p.throttle.toFixed(2)} s=${p.steering.toFixed(2)}`);
+    if (send(p)) {
+      setStatus('drive', 'DRIVE: sent — awaiting Pi acknowledgement');
+    } else {
+      setStatus('drive', 'DRIVE: NOT SENT — DataChannel unavailable');
+    }
   },
   () => {
-    send({ cmd: 'stop' });
-    setStatus('drive', 'Drive: idle');
+    if (send({ cmd: 'stop' })) {
+      setStatus('drive', 'STOP: sent — awaiting Pi acknowledgement');
+    } else {
+      setStatus('drive', 'STOP: NOT SENT — DataChannel unavailable');
+    }
   });
 
 // Camera stick: rate control. Repeated nudges while held; the camera stays put on release.

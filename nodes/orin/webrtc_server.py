@@ -278,9 +278,41 @@ def handle_command(raw: str, channel) -> None:
 
     if cmd == "stop":
         with _motion_lock:
+            interrupt_error = None
+            stop_error = None
+
             if _mission_coordinator is not None:
-                _mission_coordinator.interrupt("manual_stop_command")
-            get_client().stop()
+                try:
+                    _mission_coordinator.interrupt("manual_stop_command")
+                except Exception as exc:
+                    interrupt_error = exc
+
+            try:
+                acknowledged = bool(get_client().stop())
+            except Exception as exc:
+                acknowledged = False
+                stop_error = exc
+
+        if interrupt_error is not None:
+            message = f"Mission interruption failed: {interrupt_error}"
+            message += (
+                "; Pi acknowledged stop" if acknowledged
+                else f"; Pi stop failed: {stop_error}" if stop_error
+                else "; Pi did not acknowledge stop"
+            )
+        else:
+            message = (
+                "Pi acknowledged stop" if acknowledged
+                else f"Pi stop failed: {stop_error}" if stop_error
+                else "Pi did not acknowledge stop"
+            )
+
+        _send(channel, {
+            "event": "command_ack",
+            "cmd": "stop",
+            "ok": acknowledged and interrupt_error is None,
+            "message": message,
+        })
         return
 
     motion_commands = (
@@ -294,34 +326,101 @@ def handle_command(raw: str, channel) -> None:
     # pass the latch check and execute after E-stop has been asserted.
     with _motion_lock:
         if estop_is_active():
+            _send(channel, {
+                "event": "command_ack", "cmd": cmd,
+                "ok": False, "message": "Orin E-STOP is active",
+            })
             return
 
         if _scan_runner is not None and _scan_runner.is_running():
+            _send(channel, {
+                "event": "command_ack", "cmd": cmd,
+                "ok": False, "message": "Scan is active",
+            })
             return
 
         client = get_client()
         if _mission_coordinator is not None:
             if _mission_coordinator.mission.state not in ("complete", "fault"):
-                _mission_coordinator.interrupt("manual_motion_command")
-                client.stop()
+                interrupt_error = None
+                stop_error = None
+
+                try:
+                    _mission_coordinator.interrupt("manual_motion_command")
+                except Exception as exc:
+                    interrupt_error = exc
+
+                try:
+                    stop_acknowledged = bool(client.stop())
+                except Exception as exc:
+                    stop_acknowledged = False
+                    stop_error = exc
+
+                if interrupt_error is not None or not stop_acknowledged:
+                    if interrupt_error is not None:
+                        message = f"Mission interruption failed: {interrupt_error}"
+                    elif stop_error is not None:
+                        message = f"Pi stop failed before manual motion: {stop_error}"
+                    else:
+                        message = "Pi did not acknowledge stop; manual motion blocked"
+
+                    _send(channel, {
+                        "event": "command_ack",
+                        "cmd": cmd,
+                        "ok": False,
+                        "message": message,
+                    })
+                    return
+
         if cmd == "drive":
-            client.drive(
-                throttle=float(obj.get("throttle", 0.0)),
-                steering=float(obj.get("steering", 0.0)),
-            )
-        elif cmd == "pan":
-            get_servos().set_pan(float(obj.get("value", 0.0)))
-        elif cmd == "tilt":
-            get_servos().set_tilt(float(obj.get("value", 0.0)))
-        elif cmd == "servo":
-            get_servos().set(
-                pan=float(obj.get("pan", 0.0)),
-                tilt=float(obj.get("tilt", 0.0)),
-            )
-        elif cmd == "nudge_pan":
-            get_servos().nudge_pan(float(obj.get("value", 0.0)))
-        elif cmd == "nudge_tilt":
-            get_servos().nudge_tilt(float(obj.get("value", 0.0)))
+            try:
+                acknowledged = bool(client.drive(
+                    throttle=float(obj.get("throttle", 0.0)),
+                    steering=float(obj.get("steering", 0.0)),
+                ))
+                message = (
+                    "Pi acknowledged drive" if acknowledged
+                    else "Pi did not acknowledge drive"
+                )
+            except (TypeError, ValueError, OSError) as exc:
+                acknowledged = False
+                message = f"Drive command failed: {exc}"
+            _send(channel, {
+                "event": "command_ack",
+                "cmd": "drive",
+                "ok": acknowledged,
+                "message": message,
+            })
+        else:
+            try:
+                servos = get_servos()
+                if cmd == "pan":
+                    servos.set_pan(float(obj.get("value", 0.0)))
+                elif cmd == "tilt":
+                    servos.set_tilt(float(obj.get("value", 0.0)))
+                elif cmd == "servo":
+                    servos.set(
+                        pan=float(obj.get("pan", 0.0)),
+                        tilt=float(obj.get("tilt", 0.0)),
+                    )
+                elif cmd == "nudge_pan":
+                    servos.nudge_pan(float(obj.get("value", 0.0)))
+                elif cmd == "nudge_tilt":
+                    servos.nudge_tilt(float(obj.get("value", 0.0)))
+
+                _send(channel, {
+                    "event": "command_ack",
+                    "cmd": cmd,
+                    "ok": True,
+                    "message": f"Servo controller accepted {cmd}",
+                })
+            except Exception as exc:
+                _send(channel, {
+                    "event": "command_ack",
+                    "cmd": cmd,
+                    "ok": False,
+                    "message": f"Servo command failed: {exc}",
+                })
 
 
 def _send(channel, obj: dict) -> None:
