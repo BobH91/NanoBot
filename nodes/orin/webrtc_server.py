@@ -42,7 +42,7 @@ from camera import get_grabber, shutdown_grabber
 from apriltag_worker import AprilTagWorker
 from servo import get_servos, shutdown_servos
 from scan_map import ScanRunner
-from autonomous_nav import MissionCoordinator
+from autonomous_nav import MissionCoordinator, YawTracker
 from tcp_client import get_client, shutdown_client
 
 # ----------------------------------------------
@@ -52,6 +52,7 @@ HTTP_HOST       = "0.0.0.0"
 HTTP_PORT       = 8080
 IMU_PI_URL      = "http://192.168.4.153:9001/imu"
 IMU_TIMEOUT_S   = 2.0
+IMU_POLL_INTERVAL_S = 0.1
 VIDEO_CLOCKRATE = 90000
 VIDEO_FPS       = 30
 LOG_LEVEL       = logging.INFO
@@ -851,13 +852,26 @@ def _mission_tick(app: web.Application) -> None:
 
             next_intent = coordinator.scan_complete(scan_status)
             if next_intent.action == "turn_right":
-                # Do not guess the IMU yaw sign or initiate an unverified turn.
-                coordinator.interrupt("right_turn_direction_unverified")
-                client.stop()
+                # Monitor IMU health, but never rotate until the yaw sign
+                # has been independently verified and configured.
+                if not client.stop():
+                    coordinator.interrupt("pre_search_stop_not_acknowledged")
+                    return
                 log.warning(
-                    "MISSION STOPPED: scan found no new tag; "
+                    "MISSION SEARCH: robot remains stopped; "
                     "right-turn direction has not been verified"
                 )
+            return
+
+        if mission.state == "searching":
+            # Stage 2 monitors IMU health only. No turn command is permitted.
+            try:
+                stop_acknowledged = client.stop()
+            except Exception:
+                log.exception("Mission search stop failed")
+                stop_acknowledged = False
+            if not stop_acknowledged:
+                coordinator.interrupt("search_stop_not_acknowledged")
             return
 
         if mission.state != "approaching":
@@ -898,6 +912,87 @@ def _mission_tick(app: web.Application) -> None:
             log.info("MISSION: scan started after reaching tag")
 
 
+async def _mission_imu_loop(app: web.Application) -> None:
+    """Monitor fresh IMU samples during search without commanding motion."""
+    active_coordinator = None
+    tracker = None
+    session = app["imu_session"]
+
+    try:
+        while True:
+            with _motion_lock:
+                coordinator = _mission_coordinator
+                searching = (
+                    coordinator is not None
+                    and coordinator.mission.state == "searching"
+                )
+
+            if not searching:
+                active_coordinator = None
+                tracker = None
+                await asyncio.sleep(IMU_POLL_INTERVAL_S)
+                continue
+
+            if coordinator is not active_coordinator:
+                active_coordinator = coordinator
+                tracker = YawTracker()
+
+            try:
+                async with session.get(IMU_PI_URL) as response:
+                    if response.status != 200:
+                        raise RuntimeError(
+                            f"IMU endpoint returned HTTP {response.status}"
+                        )
+                    report = await response.json(content_type=None)
+
+                sample = tracker.update(report)
+
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("Mission IMU poll failed: %s", exc)
+                with _motion_lock:
+                    if (
+                        _mission_coordinator is coordinator
+                        and coordinator.mission.state == "searching"
+                    ):
+                        try:
+                            stop_acknowledged = get_client().stop()
+                        except Exception:
+                            log.exception("Stop after IMU poll failure failed")
+                            stop_acknowledged = False
+                        reason = (
+                            "imu_poll_failed"
+                            if stop_acknowledged
+                            else "imu_poll_failed_stop_not_acknowledged"
+                        )
+                        coordinator.interrupt(reason)
+                await asyncio.sleep(IMU_POLL_INTERVAL_S)
+                continue
+
+            if not sample.accepted and sample.reason != "duplicate_sample":
+                log.error("Mission IMU validation failed: %s", sample.reason)
+                with _motion_lock:
+                    if (
+                        _mission_coordinator is coordinator
+                        and coordinator.mission.state == "searching"
+                    ):
+                        try:
+                            stop_acknowledged = get_client().stop()
+                        except Exception:
+                            log.exception("Stop after IMU validation failure failed")
+                            stop_acknowledged = False
+                        reason = "imu_" + sample.reason
+                        if not stop_acknowledged:
+                            reason += "_stop_not_acknowledged"
+                        coordinator.interrupt(reason)
+
+            await asyncio.sleep(IMU_POLL_INTERVAL_S)
+
+    except asyncio.CancelledError:
+        raise
+
+
 async def _apriltag_loop(app: web.Application) -> None:
     worker = app["apriltag_worker"]
     grabber = get_grabber()
@@ -928,6 +1023,9 @@ async def on_startup(app: web.Application) -> None:
     app["apriltag_worker"].start()
     app["apriltag_task"] = asyncio.create_task(
         _apriltag_loop(app)
+    )
+    app["mission_imu_task"] = asyncio.create_task(
+        _mission_imu_loop(app)
     )
     app["scan_runner"] = ScanRunner(
         get_servos(),
@@ -971,10 +1069,6 @@ async def on_shutdown(app: web.Application) -> None:
         except Exception:
             log.exception("Shutdown: failed to hold servos")
 
-    imu_session = app.get("imu_session")
-    if imu_session is not None and not imu_session.closed:
-        await imu_session.close()
-
     scan_stopped = True
     if scan_runner is not None:
         scan_stopped = scan_runner.shutdown()
@@ -983,13 +1077,18 @@ async def on_shutdown(app: web.Application) -> None:
                 "Scan thread did not stop; leaving servo driver open "
                 "to avoid concurrent hardware access."
             )
-    apriltag_task = app.get("apriltag_task")
-    if apriltag_task is not None:
-        apriltag_task.cancel()
-        try:
-            await apriltag_task
-        except asyncio.CancelledError:
-            pass
+    for task_name in ("mission_imu_task", "apriltag_task"):
+        task = app.get(task_name)
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    imu_session = app.get("imu_session")
+    if imu_session is not None and not imu_session.closed:
+        await imu_session.close()
 
     apriltag_worker = app.get("apriltag_worker")
     if apriltag_worker is not None:
