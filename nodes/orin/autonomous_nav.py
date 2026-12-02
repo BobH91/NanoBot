@@ -3,6 +3,7 @@
 Produces motion intents only. No motor, servo, network-client, or WebRTC calls.
 """
 from dataclasses import dataclass
+from datetime import datetime
 import math
 import time
 from typing import Optional
@@ -255,6 +256,159 @@ class Tag0ApproachController:
             "approaching", throttle, steering, "approach_tag_%d" % self.target_id,
             target_id=self.target_id, forward_m=float(z_m), lateral_m=float(x_m))
         return self._last_intent
+
+
+@dataclass(frozen=True)
+class YawUpdate:
+    """Result of processing one IMU report."""
+    accepted: bool
+    reason: str
+    yaw_deg: Optional[float] = None
+    delta_deg: Optional[float] = None
+    total_signed_deg: Optional[float] = None
+    timestamp_utc: Optional[str] = None
+
+
+class YawTracker:
+    """Hardware-independent tracker for fresh, timestamped IMU yaw samples.
+
+    UTC timestamps identify and order Pi serial samples. The caller's
+    monotonic clock measures the interval between newly observed samples.
+    No physical turn direction is assumed.
+    """
+
+    def __init__(self, max_age_ms=250.0, max_sample_gap_s=1.0,
+                 max_delta_deg=90.0):
+        values = (max_age_ms, max_sample_gap_s, max_delta_deg)
+        if not all(isinstance(v, (int, float))
+                   and not isinstance(v, bool)
+                   and math.isfinite(v) and v > 0 for v in values):
+            raise ValueError("YawTracker limits must be finite and positive")
+        if max_delta_deg >= 180.0:
+            raise ValueError("max_delta_deg must be less than 180")
+
+        self.max_age_ms = float(max_age_ms)
+        self.max_sample_gap_s = float(max_sample_gap_s)
+        self.max_delta_deg = float(max_delta_deg)
+        self.reset()
+
+    def reset(self):
+        """Clear the baseline and accumulated signed rotation."""
+        self._last_timestamp = None
+        self._last_monotonic = None
+        self._last_yaw = None
+        self._total_signed_deg = 0.0
+
+    @property
+    def total_signed_deg(self):
+        return self._total_signed_deg
+
+    @property
+    def last_yaw_deg(self):
+        return self._last_yaw
+
+    @staticmethod
+    def _rejected(reason):
+        return YawUpdate(False, reason)
+
+    @staticmethod
+    def _parse_timestamp(value):
+        if not isinstance(value, str) or not value:
+            return None
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return None
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return None
+        return parsed
+
+    def update(self, report, *, now=None):
+        """Accept one fresh IMU report or return a rejection reason.
+
+        Rejected samples do not change the accepted baseline.
+        """
+        if not isinstance(report, dict):
+            return self._rejected("invalid_report")
+
+        if report.get("healthy") is not True:
+            return self._rejected("imu_unhealthy")
+
+        yaw = report.get("yaw")
+        age_ms = report.get("age_ms")
+        if (not isinstance(yaw, (int, float))
+                or isinstance(yaw, bool) or not math.isfinite(yaw)):
+            return self._rejected("invalid_yaw")
+        if (not isinstance(age_ms, (int, float))
+                or isinstance(age_ms, bool) or not math.isfinite(age_ms)):
+            return self._rejected("invalid_age")
+        if age_ms < 0 or age_ms > self.max_age_ms:
+            return self._rejected("stale_sample")
+
+        timestamp_text = report.get("timestamp_utc")
+        timestamp = self._parse_timestamp(timestamp_text)
+        if timestamp is None:
+            return self._rejected("invalid_timestamp")
+
+        now = time.monotonic() if now is None else now
+        if (not isinstance(now, (int, float))
+                or isinstance(now, bool) or not math.isfinite(now)):
+            return self._rejected("invalid_monotonic_time")
+        now = float(now)
+
+        yaw_deg = float(yaw) % 360.0
+
+        # First valid sample establishes a baseline, not a rotation.
+        if self._last_timestamp is None:
+            self._last_timestamp = timestamp
+            self._last_monotonic = now
+            self._last_yaw = yaw_deg
+            return YawUpdate(
+                True, "baseline", yaw_deg, 0.0,
+                self._total_signed_deg, timestamp_text
+            )
+
+        if timestamp == self._last_timestamp:
+            return self._rejected("duplicate_sample")
+        if timestamp < self._last_timestamp:
+            return self._rejected("out_of_order_sample")
+        if now <= self._last_monotonic:
+            return self._rejected("non_increasing_monotonic_time")
+
+        elapsed = now - self._last_monotonic
+        if elapsed > self.max_sample_gap_s:
+            return self._rejected("sample_gap_too_large")
+
+        # Shortest signed angular difference, including 359 -> 0 wrap.
+        delta = (yaw_deg - self._last_yaw + 180.0) % 360.0 - 180.0
+
+        # An exact half-turn has no unambiguous shortest direction.
+        if math.isclose(abs(delta), 180.0, abs_tol=1e-9):
+            return self._rejected("ambiguous_half_turn")
+        if abs(delta) > self.max_delta_deg:
+            return self._rejected("yaw_jump_too_large")
+
+        self._last_timestamp = timestamp
+        self._last_monotonic = now
+        self._last_yaw = yaw_deg
+        self._total_signed_deg += delta
+
+        return YawUpdate(
+            True, "accepted", yaw_deg, delta,
+            self._total_signed_deg, timestamp_text
+        )
+
+    def right_rotation_deg(self, sign):
+        """Convert signed rotation to right-turn progress using verified sign.
+
+        sign=+1 means increasing yaw is a right turn.
+        sign=-1 means decreasing yaw is a right turn.
+        The sign must be established independently by a controlled test.
+        """
+        if (not isinstance(sign, int) or isinstance(sign, bool)
+                or sign not in (-1, 1)):
+            raise ValueError("sign must be +1 or -1")
+        return self._total_signed_deg * sign
 
 
 @dataclass(frozen=True)

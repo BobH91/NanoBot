@@ -12,6 +12,7 @@ from autonomous_nav import (
     FrameDispatchGate,
     Tag0ApproachController,
     MissionCoordinator,
+    YawTracker,
 )
 
 
@@ -610,3 +611,161 @@ def test_mission_coordinator_search_requests_right_turn_without_moving():
     assert intent.action == "approach"
     assert intent.target_id == 9
     assert coordinator.approach.target_id == 9
+
+
+def _imu_report(yaw, timestamp, age_ms=10.0, healthy=True):
+    return {
+        "healthy": healthy,
+        "yaw": yaw,
+        "age_ms": age_ms,
+        "timestamp_utc": timestamp,
+    }
+
+
+def test_yaw_tracker_establishes_baseline_without_rotation():
+    tracker = YawTracker()
+    update = tracker.update(
+        _imu_report(10.0, "2026-12-02T12:00:00.000+00:00"),
+        now=1.0,
+    )
+    assert update.accepted and update.reason == "baseline"
+    assert update.delta_deg == 0.0
+    assert tracker.total_signed_deg == 0.0
+
+
+def test_yaw_tracker_handles_wraparound_in_both_directions():
+    tracker = YawTracker()
+    tracker.update(_imu_report(359.0, "2026-12-02T12:00:00.000+00:00"),
+                   now=1.0)
+    forward = tracker.update(
+        _imu_report(1.0, "2026-12-02T12:00:00.100+00:00"), now=1.1
+    )
+    assert forward.accepted and forward.delta_deg == 2.0
+
+    tracker.reset()
+    tracker.update(_imu_report(1.0, "2026-12-02T12:00:00.000+00:00"),
+                   now=1.0)
+    reverse = tracker.update(
+        _imu_report(359.0, "2026-12-02T12:00:00.100+00:00"), now=1.1
+    )
+    assert reverse.accepted and reverse.delta_deg == -2.0
+
+
+def test_yaw_tracker_rejects_unhealthy_and_stale_samples():
+    tracker = YawTracker()
+    unhealthy = tracker.update(
+        _imu_report(10, "2026-12-02T12:00:00.000+00:00", healthy=False),
+        now=1.0,
+    )
+    stale = tracker.update(
+        _imu_report(10, "2026-12-02T12:00:00.000+00:00", age_ms=251),
+        now=1.0,
+    )
+    assert not unhealthy.accepted and unhealthy.reason == "imu_unhealthy"
+    assert not stale.accepted and stale.reason == "stale_sample"
+    assert tracker.last_yaw_deg is None
+
+
+def test_yaw_tracker_rejects_duplicate_and_out_of_order_samples():
+    tracker = YawTracker()
+    first = "2026-12-02T12:00:00.000+00:00"
+    tracker.update(_imu_report(10, first), now=1.0)
+
+    duplicate = tracker.update(_imu_report(11, first), now=1.1)
+    older = tracker.update(
+        _imu_report(11, "2026-12-01T12:00:00.000+00:00"), now=1.2
+    )
+    assert duplicate.reason == "duplicate_sample"
+    assert older.reason == "out_of_order_sample"
+    assert tracker.last_yaw_deg == 10.0
+
+
+def test_yaw_tracker_rejects_large_gaps_and_jumps():
+    tracker = YawTracker(max_delta_deg=45.0, max_sample_gap_s=0.5)
+    tracker.update(_imu_report(10, "2026-12-02T12:00:00.000+00:00"),
+                   now=1.0)
+
+    gap = tracker.update(
+        _imu_report(11, "2026-12-02T12:00:00.100+00:00"), now=1.6
+    )
+    assert gap.reason == "sample_gap_too_large"
+
+    jump = tracker.update(
+        _imu_report(80, "2026-12-02T12:00:00.100+00:00"), now=1.1
+    )
+    assert jump.reason == "yaw_jump_too_large"
+    assert tracker.last_yaw_deg == 10.0
+
+
+def test_yaw_tracker_rejects_ambiguous_half_turn():
+    tracker = YawTracker()
+    tracker.update(_imu_report(0, "2026-12-02T12:00:00.000+00:00"),
+                   now=1.0)
+    update = tracker.update(
+        _imu_report(180, "2026-12-02T12:00:00.100+00:00"), now=1.1
+    )
+    assert not update.accepted
+    assert update.reason == "ambiguous_half_turn"
+
+
+def test_yaw_tracker_requires_explicit_right_turn_sign():
+    tracker = YawTracker()
+    tracker.update(_imu_report(10, "2026-12-02T12:00:00.000+00:00"),
+                   now=1.0)
+    tracker.update(
+        _imu_report(20, "2026-12-02T12:00:00.100+00:00"), now=1.1
+    )
+    assert tracker.right_rotation_deg(+1) == 10.0
+    assert tracker.right_rotation_deg(-1) == -10.0
+
+    try:
+        tracker.right_rotation_deg(0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("invalid sign should raise ValueError")
+
+
+def test_yaw_tracker_reset_clears_baseline_and_accumulation():
+    tracker = YawTracker()
+    tracker.update(_imu_report(10, "2026-12-02T12:00:00.000+00:00"),
+                   now=1.0)
+    tracker.update(
+        _imu_report(20, "2026-12-02T12:00:00.100+00:00"), now=1.1
+    )
+    tracker.reset()
+    assert tracker.last_yaw_deg is None
+    assert tracker.total_signed_deg == 0.0
+
+    baseline = tracker.update(
+        _imu_report(200, "2026-12-02T12:00:01.000+00:00"), now=2.0
+    )
+    assert baseline.accepted and baseline.reason == "baseline"
+    assert baseline.delta_deg == 0.0
+
+def test_yaw_tracker_gap_requires_explicit_reset():
+    tracker = YawTracker(max_sample_gap_s=0.5)
+    tracker.update(
+        _imu_report(10, "2026-12-02T12:00:00.000+00:00"),
+        now=1.0,
+    )
+
+    gap = tracker.update(
+        _imu_report(11, "2026-12-02T12:00:00.600+00:00"),
+        now=1.6,
+    )
+    assert gap.reason == "sample_gap_too_large"
+
+    still_blocked = tracker.update(
+        _imu_report(12, "2026-12-02T12:00:00.700+00:00"),
+        now=1.7,
+    )
+    assert still_blocked.reason == "sample_gap_too_large"
+
+    tracker.reset()
+    baseline = tracker.update(
+        _imu_report(12, "2026-12-02T12:00:00.800+00:00"),
+        now=1.8,
+    )
+    assert baseline.accepted and baseline.reason == "baseline"
+    assert tracker.total_signed_deg == 0.0
