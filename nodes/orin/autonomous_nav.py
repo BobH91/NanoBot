@@ -634,3 +634,61 @@ class MissionCoordinator:
 
     def interrupt(self, reason="mission_interrupted"):
         return self.mission.interrupt(reason)
+
+
+class MissionYawSearch:
+    """Connect validated IMU yaw measurements to mission search progress.
+
+    This component produces mission intents only. It never commands hardware.
+    The right-turn sign must be explicitly verified and configured.
+    """
+
+    def __init__(self, right_turn_sign=None):
+        if right_turn_sign is not None and (
+            not isinstance(right_turn_sign, int)
+            or isinstance(right_turn_sign, bool)
+            or right_turn_sign not in (-1, 1)
+        ):
+            raise ValueError("right_turn_sign must be None, +1, or -1")
+
+        self.right_turn_sign = right_turn_sign
+        self.yaw_tracker = YawTracker()
+        self.active = False
+
+    def start(self, coordinator):
+        """Start a fresh yaw measurement baseline for an active search."""
+        if coordinator.mission.state != "searching":
+            raise ValueError("mission must be searching before yaw tracking")
+
+        self.yaw_tracker.reset()
+        self.active = True
+
+    def update(self, coordinator, report, visible_tag_ids=(), *, now=None):
+        """Update search progress from one new IMU report."""
+        if not self.active:
+            return coordinator.interrupt("yaw_search_not_started")
+
+        if coordinator.mission.state != "searching":
+            self.active = False
+            return coordinator.interrupt("yaw_search_mission_not_searching")
+
+        if self.right_turn_sign is None:
+            self.active = False
+            return coordinator.interrupt("right_turn_direction_unverified")
+
+        sample = self.yaw_tracker.update(report, now=now)
+        if not sample.accepted:
+            self.active = False
+            return coordinator.interrupt("imu_" + sample.reason)
+
+        right_rotation = self.yaw_tracker.right_rotation_deg(
+            self.right_turn_sign
+        )
+        intent = coordinator.search_progress(
+            right_rotation, visible_tag_ids
+        )
+
+        if intent.state != "searching":
+            self.active = False
+
+        return intent

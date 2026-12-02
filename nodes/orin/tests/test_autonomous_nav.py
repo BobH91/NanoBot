@@ -12,6 +12,7 @@ from autonomous_nav import (
     FrameDispatchGate,
     Tag0ApproachController,
     MissionCoordinator,
+    MissionYawSearch,
     YawTracker,
 )
 
@@ -769,3 +770,134 @@ def test_yaw_tracker_gap_requires_explicit_reset():
     )
     assert baseline.accepted and baseline.reason == "baseline"
     assert tracker.total_signed_deg == 0.0
+
+def _searching_coordinator():
+    coordinator = MissionCoordinator(target_count=2)
+    coordinator.start()
+    coordinator.mission.target_reached(0)
+    coordinator.scan_complete({"state": "done", "tags": []})
+    assert coordinator.mission.state == "searching"
+    return coordinator
+
+
+def test_mission_yaw_search_rejects_invalid_turn_signs():
+    for sign in (True, False, 0, 2, -2, "1"):
+        try:
+            MissionYawSearch(right_turn_sign=sign)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"invalid right-turn sign accepted: {sign!r}")
+
+
+def test_mission_yaw_search_can_only_start_while_searching():
+    coordinator = MissionCoordinator(target_count=2)
+    coordinator.start()
+    search = MissionYawSearch(right_turn_sign=1)
+
+    try:
+        search.start(coordinator)
+    except ValueError as exc:
+        assert "searching" in str(exc)
+    else:
+        raise AssertionError("yaw search started before mission entered search")
+
+
+def test_mission_yaw_search_tracks_both_verified_turn_directions():
+    for sign, first_yaw, second_yaw in (
+        (1, 10.0, 25.0),
+        (-1, 25.0, 10.0),
+    ):
+        coordinator = _searching_coordinator()
+        search = MissionYawSearch(right_turn_sign=sign)
+        search.start(coordinator)
+
+        baseline = search.update(
+            coordinator,
+            _imu_report(first_yaw, "2026-12-02T12:00:00.000+00:00"),
+            now=1.0,
+        )
+        progress = search.update(
+            coordinator,
+            _imu_report(second_yaw, "2026-12-02T12:00:00.100+00:00"),
+            now=1.1,
+        )
+
+        assert baseline.state == "searching"
+        assert progress.state == "searching"
+        assert search.yaw_tracker.right_rotation_deg(sign) == 15.0
+
+
+def test_mission_yaw_search_fails_closed_without_verified_turn_sign():
+    coordinator = _searching_coordinator()
+    search = MissionYawSearch()
+    search.start(coordinator)
+
+    intent = search.update(
+        coordinator,
+        _imu_report(10, "2026-12-02T12:00:00.000+00:00"),
+        now=1.0,
+    )
+
+    assert intent.state == "fault"
+    assert intent.reason == "right_turn_direction_unverified"
+    assert not search.active
+
+
+def test_mission_yaw_search_faults_on_stale_imu_sample():
+    coordinator = _searching_coordinator()
+    search = MissionYawSearch(right_turn_sign=1)
+    search.start(coordinator)
+
+    intent = search.update(
+        coordinator,
+        _imu_report(10, "2026-12-02T12:00:00.000+00:00", age_ms=251),
+        now=1.0,
+    )
+
+    assert intent.state == "fault"
+    assert intent.reason == "imu_stale_sample"
+    assert not search.active
+
+
+def test_mission_yaw_search_transitions_to_approach_when_new_tag_appears():
+    coordinator = _searching_coordinator()
+    search = MissionYawSearch(right_turn_sign=1)
+    search.start(coordinator)
+    search.update(
+        coordinator,
+        _imu_report(10, "2026-12-02T12:00:00.000+00:00"),
+        now=1.0,
+    )
+
+    intent = search.update(
+        coordinator,
+        _imu_report(20, "2026-12-02T12:00:00.100+00:00"),
+        visible_tag_ids=[9],
+        now=1.1,
+    )
+
+    assert intent.state == "approaching"
+    assert intent.action == "approach"
+    assert intent.target_id == 9
+    assert not search.active
+
+
+def test_mission_yaw_search_faults_after_full_rotation_without_new_tag():
+    coordinator = _searching_coordinator()
+    search = MissionYawSearch(right_turn_sign=1)
+    search.start(coordinator)
+
+    intent = None
+    yaws = (0, 80, 160, 240, 320, 0)
+    for index, yaw in enumerate(yaws):
+        timestamp = f"2026-12-02T12:00:00.{index * 100:03d}+00:00"
+        intent = search.update(
+            coordinator,
+            _imu_report(yaw, timestamp),
+            now=1.0 + index * 0.1,
+        )
+
+    assert intent.state == "fault"
+    assert intent.reason == "full_rotation_no_new_tag"
+    assert not search.active
