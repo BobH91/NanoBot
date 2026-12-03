@@ -640,7 +640,8 @@ class MissionYawSearch:
     """Connect validated IMU yaw measurements to mission search progress.
 
     This component produces mission intents only. It never commands hardware.
-    The right-turn sign must be explicitly verified and configured.
+    Stationary tag discovery works without a configured turn sign.
+    IMU-guided right rotation requires an explicitly verified turn sign.
     """
 
     def __init__(self, right_turn_sign=None):
@@ -672,17 +673,17 @@ class MissionYawSearch:
             self.active = False
             return coordinator.interrupt("yaw_search_mission_not_searching")
 
-        if self.right_turn_sign is None:
-            self.active = False
-            return coordinator.interrupt("right_turn_direction_unverified")
-
         sample = self.yaw_tracker.update(report, now=now)
-        if not sample.accepted:
+        if not sample.accepted and sample.reason != "duplicate_sample":
             self.active = False
             return coordinator.interrupt("imu_" + sample.reason)
 
-        right_rotation = self.yaw_tracker.right_rotation_deg(
-            self.right_turn_sign
+        # Stage 1 is stationary: without a configured turn sign, report zero
+        # turn progress while still allowing fresh detections to be selected.
+        # A duplicate IMU sample may still carry a newly visible camera tag.
+        right_rotation = (
+            0.0 if self.right_turn_sign is None
+            else self.yaw_tracker.right_rotation_deg(self.right_turn_sign)
         )
         intent = coordinator.search_progress(
             right_rotation, visible_tag_ids

@@ -2,6 +2,8 @@ import ast
 import asyncio
 import logging
 import threading
+import time
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,11 +22,14 @@ env = {
     "__builtins__": __builtins__,
     "asyncio": asyncio,
     "threading": threading,
+    "time": time,
+    "math": math,
     "logging": logging,
     "log": logging.getLogger("mission-test"),
     "web": SimpleNamespace(Application=object),
     "_motion_lock": threading.RLock(),
     "_mission_coordinator": None,
+    "estop_is_active": lambda: False,
     "IMU_POLL_INTERVAL_S": 0.001,
     "IMU_PI_URL": "http://pi/imu",
 }
@@ -51,9 +56,11 @@ class Coordinator:
 
 
 class Client:
-    def __init__(self, stop_result=True, stop_error=None):
+    def __init__(self, stop_result=True, stop_error=None,
+                 stop_results=None):
         self.stop_result = stop_result
         self.stop_error = stop_error
+        self.stop_results = iter(stop_results) if stop_results is not None else None
         self.stop_calls = 0
 
     def is_connected(self):
@@ -66,6 +73,8 @@ class Client:
         self.stop_calls += 1
         if self.stop_error:
             raise self.stop_error
+        if self.stop_results is not None:
+            return next(self.stop_results)
         return self.stop_result
 
 
@@ -77,6 +86,40 @@ class Tracker:
     def update(self, report):
         self.reports.append(report)
         return next(self.results)
+
+
+class FakeMissionYawSearch:
+    def __init__(self):
+        factory = env.get("YawTracker", lambda: Tracker([]))
+        self.tracker = factory()
+
+    def start(self, coordinator):
+        assert coordinator.mission.state == "searching"
+
+    def update(self, coordinator, report, visible_tag_ids=(), now=None):
+        result = self.tracker.update(report)
+        if not result.accepted and result.reason != "duplicate_sample":
+            coordinator.interrupt("imu_" + result.reason)
+        return SimpleNamespace(
+            state=coordinator.mission.state,
+            reason=result.reason,
+        )
+
+
+env["MissionYawSearch"] = FakeMissionYawSearch
+
+
+class IdleScanRunner:
+    def is_running(self):
+        return False
+
+
+def mission_app(session):
+    return {
+        "imu_session": session,
+        "scan_runner": IdleScanRunner(),
+        "apriltag_worker": SimpleNamespace(latest_result=lambda: None),
+    }
 
 
 class Response:
@@ -120,20 +163,17 @@ def rejected(reason):
     return SimpleNamespace(accepted=False, reason=reason)
 
 
-def test_search_tick_requires_stop_acknowledgement():
-    for result, expected_fault in ((True, []), (False, [
-        "search_stop_not_acknowledged"
-    ])):
-        coordinator = Coordinator()
-        client = Client(stop_result=result)
-        env.update(
-            _mission_coordinator=coordinator,
-            get_client=lambda client=client: client,
-            estop_is_active=lambda: False,
-        )
-        env["_mission_tick"]({"scan_runner": object()})
-        assert client.stop_calls == 1
-        assert coordinator.interrupts == expected_fault
+def test_search_tick_does_not_issue_stationary_search_stop():
+    coordinator = Coordinator()
+    client = Client()
+    env.update(
+        _mission_coordinator=coordinator,
+        get_client=lambda: client,
+        estop_is_active=lambda: False,
+    )
+    env["_mission_tick"]({"scan_runner": object()})
+    assert client.stop_calls == 0
+    assert coordinator.interrupts == []
 
 
 def test_search_tick_faults_if_stop_raises():
@@ -145,8 +185,8 @@ def test_search_tick_faults_if_stop_raises():
         estop_is_active=lambda: False,
     )
     env["_mission_tick"]({"scan_runner": object()})
-    assert client.stop_calls == 1
-    assert coordinator.interrupts == ["search_stop_not_acknowledged"]
+    assert client.stop_calls == 0
+    assert coordinator.interrupts == []
 
 
 async def cancel_loop(task):
@@ -172,7 +212,7 @@ def test_imu_loop_does_not_poll_outside_search():
         session = Session([])
         env["_mission_coordinator"] = None
         task = asyncio.create_task(
-            env["_mission_imu_loop"]({"imu_session": session})
+            env["_mission_imu_loop"](mission_app(session))
         )
         await asyncio.sleep(0.01)
         await cancel_loop(task)
@@ -196,7 +236,7 @@ def test_imu_loop_accepts_baseline_and_ignores_duplicate():
             YawTracker=lambda: tracker,
         )
         task = asyncio.create_task(
-            env["_mission_imu_loop"]({"imu_session": session})
+            env["_mission_imu_loop"](mission_app(session))
         )
         for _ in range(100):
             if len(tracker.reports) == 2:
@@ -205,7 +245,7 @@ def test_imu_loop_accepts_baseline_and_ignores_duplicate():
         assert len(tracker.reports) == 2
         await cancel_loop(task)
 
-        assert client.stop_calls == 0
+        assert client.stop_calls == 1
         assert coordinator.interrupts == []
 
     asyncio.run(run())
@@ -223,7 +263,7 @@ def test_imu_validation_failure_stops_and_faults():
             YawTracker=lambda: tracker,
         )
         task = asyncio.create_task(
-            env["_mission_imu_loop"]({"imu_session": session})
+            env["_mission_imu_loop"](mission_app(session))
         )
         for _ in range(100):
             if coordinator.interrupts:
@@ -240,7 +280,7 @@ def test_imu_validation_failure_stops_and_faults():
 def test_imu_validation_failure_reports_unacknowledged_stop():
     async def run():
         coordinator = Coordinator()
-        client = Client(stop_result=False)
+        client = Client(stop_results=[True])
         tracker = Tracker([rejected("stale_sample")])
         session = Session([Response({"healthy": True})])
         env.update(
@@ -249,7 +289,7 @@ def test_imu_validation_failure_reports_unacknowledged_stop():
             YawTracker=lambda: tracker,
         )
         task = asyncio.create_task(
-            env["_mission_imu_loop"]({"imu_session": session})
+            env["_mission_imu_loop"](mission_app(session))
         )
         for _ in range(100):
             if coordinator.interrupts:
@@ -258,9 +298,7 @@ def test_imu_validation_failure_reports_unacknowledged_stop():
         await cancel_loop(task)
 
         assert client.stop_calls == 1
-        assert coordinator.interrupts == [
-            "imu_stale_sample_stop_not_acknowledged"
-        ]
+        assert coordinator.interrupts == ["imu_stale_sample"]
 
     asyncio.run(run())
 
@@ -275,7 +313,7 @@ def test_imu_http_failure_stops_and_faults():
             get_client=lambda: client,
         )
         task = asyncio.create_task(
-            env["_mission_imu_loop"]({"imu_session": session})
+            env["_mission_imu_loop"](mission_app(session))
         )
         for _ in range(100):
             if coordinator.interrupts:
@@ -283,7 +321,7 @@ def test_imu_http_failure_stops_and_faults():
             await asyncio.sleep(0.001)
         await cancel_loop(task)
 
-        assert client.stop_calls == 1
+        assert client.stop_calls == 2
         assert coordinator.interrupts == ["imu_poll_failed"]
 
     asyncio.run(run())
@@ -292,14 +330,14 @@ def test_imu_http_failure_stops_and_faults():
 def test_imu_http_failure_reports_unacknowledged_stop():
     async def run():
         coordinator = Coordinator()
-        client = Client(stop_result=False)
+        client = Client(stop_results=[True, False])
         session = Session([OSError("IMU unavailable")])
         env.update(
             _mission_coordinator=coordinator,
             get_client=lambda: client,
         )
         task = asyncio.create_task(
-            env["_mission_imu_loop"]({"imu_session": session})
+            env["_mission_imu_loop"](mission_app(session))
         )
         for _ in range(100):
             if coordinator.interrupts:
@@ -307,9 +345,146 @@ def test_imu_http_failure_reports_unacknowledged_stop():
             await asyncio.sleep(0.001)
         await cancel_loop(task)
 
-        assert client.stop_calls == 1
+        assert client.stop_calls == 2
         assert coordinator.interrupts == [
             "imu_poll_failed_stop_not_acknowledged"
         ]
+
+    asyncio.run(run())
+
+
+# Integration coverage: exercise the production IMU loop with the real
+# MissionCoordinator and MissionYawSearch, while keeping hardware mocked.
+import sys
+from datetime import datetime, timedelta, timezone
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from autonomous_nav import (
+    MAX_FRAME_AGE_S,
+    MAX_FUTURE_SKEW_S,
+    MissionCoordinator,
+    MissionYawSearch,
+)
+
+env.update(
+    MAX_FRAME_AGE_S=MAX_FRAME_AGE_S,
+    MAX_FUTURE_SKEW_S=MAX_FUTURE_SKEW_S,
+)
+
+
+class ContinuousSession:
+    """Return valid, uniquely timestamped IMU reports without exhausting."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def get(self, url):
+        self.calls += 1
+        timestamp = (
+            datetime.now(timezone.utc)
+            + timedelta(microseconds=self.calls)
+        ).isoformat()
+        return RequestContext(Response({
+            "healthy": True,
+            "yaw": 30.0,
+            "age_ms": 10.0,
+            "timestamp_utc": timestamp,
+        }))
+
+
+class LatestTagFrame:
+    def __init__(self, frame_time):
+        self.frame_time = frame_time
+        self.calls = 0
+
+    def latest_result(self):
+        self.calls += 1
+        frame_time = (
+            self.frame_time()
+            if callable(self.frame_time)
+            else self.frame_time
+        )
+        return SimpleNamespace(
+            frame_time=frame_time,
+            error=None,
+            detected=False,
+            tag_id=None,
+            hamming=None,
+            tags=(SimpleNamespace(tag_id=8, hamming=0),),
+        )
+
+
+def real_search_coordinator():
+    coordinator = MissionCoordinator(target_count=2)
+    coordinator.start()
+    coordinator.mission.target_reached(0)
+    coordinator.scan_complete({"state": "done", "tags": []})
+    assert coordinator.mission.state == "searching"
+    return coordinator
+
+
+async def run_real_search_frame_test(frame_time, expected_state):
+    coordinator = real_search_coordinator()
+    client = Client()
+    session = ContinuousSession()
+    worker = LatestTagFrame(frame_time)
+    app = mission_app(session)
+    app["apriltag_worker"] = worker
+
+    env.update(
+        _mission_coordinator=coordinator,
+        get_client=lambda: client,
+        estop_is_active=lambda: False,
+        MissionYawSearch=MissionYawSearch,
+    )
+
+    task = asyncio.create_task(env["_mission_imu_loop"](app))
+
+    try:
+        for _ in range(200):
+            if expected_state == "approaching":
+                if coordinator.mission.state != "searching":
+                    break
+            elif worker.calls:
+                # latest_result() and search.update() execute in the same
+                # synchronous loop section.
+                await asyncio.sleep(0)
+                break
+            await asyncio.sleep(0.001)
+
+        assert worker.calls > 0
+        assert coordinator.mission.state == expected_state
+        assert coordinator.mission.target_id == (
+            8 if expected_state == "approaching" else None
+        )
+        assert client.stop_calls == 1
+    finally:
+        await cancel_loop(task)
+
+
+def test_real_search_accepts_fresh_tag_frame_after_search_starts():
+    async def run():
+        await run_real_search_frame_test(
+            lambda: time.monotonic(), "approaching"
+        )
+
+    asyncio.run(run())
+
+
+def test_real_search_ignores_stale_tag_frame():
+    async def run():
+        await run_real_search_frame_test(
+            lambda: time.monotonic() - 1.0, "searching"
+        )
+
+    asyncio.run(run())
+
+
+def test_real_search_ignores_frame_captured_before_search_starts():
+    async def run():
+        captured_before_search = time.monotonic()
+        await run_real_search_frame_test(
+            captured_before_search, "searching"
+        )
 
     asyncio.run(run())

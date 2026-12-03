@@ -26,6 +26,7 @@ import asyncio
 import fractions
 import json
 import logging
+import math
 import os
 import signal
 import sys
@@ -42,7 +43,10 @@ from camera import get_grabber, shutdown_grabber
 from apriltag_worker import AprilTagWorker
 from servo import get_servos, shutdown_servos
 from scan_map import ScanRunner
-from autonomous_nav import MissionCoordinator, YawTracker
+from autonomous_nav import (
+    MAX_FRAME_AGE_S, MAX_FUTURE_SKEW_S,
+    MissionCoordinator, MissionYawSearch,
+)
 from tcp_client import get_client, shutdown_client
 
 # ----------------------------------------------
@@ -864,14 +868,8 @@ def _mission_tick(app: web.Application) -> None:
             return
 
         if mission.state == "searching":
-            # Stage 2 monitors IMU health only. No turn command is permitted.
-            try:
-                stop_acknowledged = client.stop()
-            except Exception:
-                log.exception("Mission search stop failed")
-                stop_acknowledged = False
-            if not stop_acknowledged:
-                coordinator.interrupt("search_stop_not_acknowledged")
+            # The IMU loop exclusively owns stationary search processing.
+            # No search-turn motor command is permitted in this stage.
             return
 
         if mission.state != "approaching":
@@ -913,9 +911,10 @@ def _mission_tick(app: web.Application) -> None:
 
 
 async def _mission_imu_loop(app: web.Application) -> None:
-    """Monitor fresh IMU samples during search without commanding motion."""
+    """Monitor IMU and fresh tag detections during stationary search."""
     active_coordinator = None
-    tracker = None
+    search = None
+    search_started_at = None
     session = app["imu_session"]
 
     try:
@@ -929,13 +928,57 @@ async def _mission_imu_loop(app: web.Application) -> None:
 
             if not searching:
                 active_coordinator = None
-                tracker = None
+                search = None
+                search_started_at = None
                 await asyncio.sleep(IMU_POLL_INTERVAL_S)
                 continue
 
             if coordinator is not active_coordinator:
                 active_coordinator = coordinator
-                tracker = YawTracker()
+                search = MissionYawSearch()
+
+                try:
+                    search.start(coordinator)
+                    # Search is stationary. Confirm the drive stop before
+                    # accepting detections. No turn command is issued here.
+                    with _motion_lock:
+                        if (
+                            _mission_coordinator is not coordinator
+                            or coordinator.mission.state != "searching"
+                        ):
+                            continue
+                        acknowledged = bool(get_client().stop())
+                        if not acknowledged:
+                            coordinator.interrupt(
+                                "search_stop_not_acknowledged"
+                            )
+                            continue
+
+                    search_started_at = time.monotonic()
+                    log.info(
+                        "MISSION SEARCH: stationary tag discovery started; "
+                        "robot rotation disabled"
+                    )
+
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception("Could not start stationary mission search")
+                    with _motion_lock:
+                        if (
+                            _mission_coordinator is coordinator
+                            and coordinator.mission.state == "searching"
+                        ):
+                            try:
+                                acknowledged = bool(get_client().stop())
+                            except Exception:
+                                acknowledged = False
+                            reason = "yaw_search_start_failed"
+                            if not acknowledged:
+                                reason += "_stop_not_acknowledged"
+                            coordinator.interrupt(reason)
+                    await asyncio.sleep(IMU_POLL_INTERVAL_S)
+                    continue
 
             try:
                 async with session.get(IMU_PI_URL) as response:
@@ -944,8 +987,6 @@ async def _mission_imu_loop(app: web.Application) -> None:
                             f"IMU endpoint returned HTTP {response.status}"
                         )
                     report = await response.json(content_type=None)
-
-                sample = tracker.update(report)
 
             except asyncio.CancelledError:
                 raise
@@ -957,35 +998,110 @@ async def _mission_imu_loop(app: web.Application) -> None:
                         and coordinator.mission.state == "searching"
                     ):
                         try:
-                            stop_acknowledged = get_client().stop()
+                            acknowledged = bool(get_client().stop())
                         except Exception:
                             log.exception("Stop after IMU poll failure failed")
-                            stop_acknowledged = False
-                        reason = (
-                            "imu_poll_failed"
-                            if stop_acknowledged
-                            else "imu_poll_failed_stop_not_acknowledged"
-                        )
+                            acknowledged = False
+                        reason = "imu_poll_failed"
+                        if not acknowledged:
+                            reason += "_stop_not_acknowledged"
                         coordinator.interrupt(reason)
                 await asyncio.sleep(IMU_POLL_INTERVAL_S)
                 continue
 
-            if not sample.accepted and sample.reason != "duplicate_sample":
-                log.error("Mission IMU validation failed: %s", sample.reason)
-                with _motion_lock:
-                    if (
-                        _mission_coordinator is coordinator
-                        and coordinator.mission.state == "searching"
-                    ):
+            with _motion_lock:
+                if (
+                    _mission_coordinator is not coordinator
+                    or coordinator.mission.state != "searching"
+                ):
+                    pass
+                else:
+                    client = get_client()
+                    runner = app.get("scan_runner")
+                    safety_reason = None
+
+                    if estop_is_active():
+                        safety_reason = "local_estop_active"
+                    elif not client.is_connected():
+                        safety_reason = "pi_disconnected"
+                    elif client.get_pi_estop_status() is not False:
+                        safety_reason = "pi_estop_not_confirmed_clear"
+                    elif runner is None or runner.is_running():
+                        safety_reason = "scan_active_during_search"
+
+                    if safety_reason is not None:
                         try:
-                            stop_acknowledged = get_client().stop()
+                            acknowledged = bool(client.stop())
                         except Exception:
-                            log.exception("Stop after IMU validation failure failed")
-                            stop_acknowledged = False
-                        reason = "imu_" + sample.reason
-                        if not stop_acknowledged:
-                            reason += "_stop_not_acknowledged"
-                        coordinator.interrupt(reason)
+                            log.exception("Mission safety stop failed")
+                            acknowledged = False
+
+                        if not acknowledged:
+                            safety_reason += "_stop_not_acknowledged"
+                        coordinator.interrupt(safety_reason)
+
+                    else:
+                        result = app["apriltag_worker"].latest_result()
+                        visible_tag_ids = []
+                        now = time.monotonic()
+                        frame_time = getattr(result, "frame_time", None)
+
+                        if (
+                            result is not None
+                            and not getattr(result, "error", None)
+                            and isinstance(frame_time, (int, float))
+                            and not isinstance(frame_time, bool)
+                            and math.isfinite(frame_time)
+                            and frame_time > search_started_at
+                        ):
+                            age = now - float(frame_time)
+
+                            if -MAX_FUTURE_SKEW_S <= age <= MAX_FRAME_AGE_S:
+                                tags = getattr(result, "tags", ())
+
+                                if isinstance(tags, (tuple, list)):
+                                    visible_tag_ids = [
+                                        tag.tag_id for tag in tags
+                                        if (
+                                            isinstance(
+                                                getattr(tag, "tag_id", None),
+                                                int,
+                                            )
+                                            and not isinstance(tag.tag_id, bool)
+                                            and tag.tag_id >= 0
+                                            and getattr(tag, "hamming", None) == 0
+                                        )
+                                    ]
+
+                                if (
+                                    not visible_tag_ids
+                                    and getattr(result, "detected", False)
+                                    and isinstance(
+                                        getattr(result, "tag_id", None), int
+                                    )
+                                    and not isinstance(result.tag_id, bool)
+                                    and result.tag_id >= 0
+                                    and getattr(result, "hamming", None) == 0
+                                ):
+                                    visible_tag_ids = [result.tag_id]
+
+                        intent = search.update(
+                            coordinator,
+                            report,
+                            visible_tag_ids=visible_tag_ids,
+                            now=now,
+                        )
+
+                        if intent.state == "fault":
+                            log.error(
+                                "MISSION SEARCH fault: %s", intent.reason
+                            )
+                        elif intent.state == "approaching":
+                            log.info(
+                                "MISSION SEARCH found tag %s; "
+                                "robot remains stopped",
+                                intent.target_id,
+                            )
 
             await asyncio.sleep(IMU_POLL_INTERVAL_S)
 

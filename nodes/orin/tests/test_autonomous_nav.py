@@ -828,7 +828,7 @@ def test_mission_yaw_search_tracks_both_verified_turn_directions():
         assert search.yaw_tracker.right_rotation_deg(sign) == 15.0
 
 
-def test_mission_yaw_search_fails_closed_without_verified_turn_sign():
+def test_mission_yaw_search_without_turn_sign_stays_stationary():
     coordinator = _searching_coordinator()
     search = MissionYawSearch()
     search.start(coordinator)
@@ -839,8 +839,27 @@ def test_mission_yaw_search_fails_closed_without_verified_turn_sign():
         now=1.0,
     )
 
-    assert intent.state == "fault"
-    assert intent.reason == "right_turn_direction_unverified"
+    assert intent.state == "searching"
+    assert intent.action == "turn_right"
+    assert search.active
+    assert search.yaw_tracker.total_signed_deg == 0.0
+
+
+def test_mission_yaw_search_duplicate_imu_can_process_new_tag():
+    coordinator = _searching_coordinator()
+    search = MissionYawSearch()
+    search.start(coordinator)
+    report = _imu_report(10, "2026-12-02T12:00:00.000+00:00")
+
+    baseline = search.update(coordinator, report, now=1.0)
+    found = search.update(
+        coordinator, report, visible_tag_ids=[8], now=1.1
+    )
+
+    assert baseline.state == "searching"
+    assert found.state == "approaching"
+    assert found.target_id == 8
+    assert coordinator.approach.target_id == 8
     assert not search.active
 
 
